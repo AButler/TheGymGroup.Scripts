@@ -88,7 +88,7 @@ $debtsToFind = @()
 [decimal]$unfreezeCharge = 0.0
 
 foreach ($charge in $previewResponse.previewCharges) {
-  if ($charge.paidPeriodFrom -eq [DateTime]::Today.ToString("yyyy-MM-dd") -and $charge.chargeType -eq 'MEMBERSHIP_CHARGE') {
+  if ($charge.paidPeriodFrom -eq [DateTime]::Today.ToString("yyyy-MM-dd") -and ($charge.chargeType -eq 'MEMBERSHIP_CHARGE' -or $charge.chargeType -eq 'MODULE_FEE')) {
     Write-Host "  [$($charge.dueDate)] $($charge.paidPeriodFrom) - $($charge.paidPeriodTo) | $($charge.amount.amount.ToString("C")) - $($charge.description) [$($charge.chargeType)]" -ForegroundColor Green
 
     $unfreezeCharge += $charge.amount.amount

@@ -1,12 +1,18 @@
+using namespace System.Management.Automation.Host
+
+param(
+  [switch]$Verbose
+)
+
 $ErrorActionPreference = 'Stop'
 
-$memberId = 1210573334
+$memberId = Read-Host 'Enter existing Member ID'
 $addonProductsToAdd = @( 
   'Guest Pass'
   'Additional Gyms'
 )
 $addonsToRemove = @(
-  'Yanga'
+  
 )
 
 $cancellationReasonName = 'Unknown'
@@ -24,6 +30,14 @@ Write-Host "Getting customer..."
 $customer = Invoke-RestMethod -Uri "$baseUrl/v1/cross-studio/customers/$memberId" -Method Get -Headers @{ 'x-api-key' = $crossStudioApiKey }
 
 $apiKey = $gymIds[$customer.studioId.ToString()].apiKey
+
+$accountBalanceResponse = Invoke-RestMethod -Method Get -Uri "$baseUrl/v1/customers/$memberId/account/balances" -Headers @{ 'x-api-key' = $apiKey }
+$accountBalance = $accountBalanceResponse.accountBalance.amount
+
+if ($accountBalance -lt 0) {
+  Write-Error "Account balance (£$accountBalance) is negative!"
+  exit
+}
 
 Write-Host "Getting contracts..."
 
@@ -51,7 +65,7 @@ $visiblePurchasableAddons = $purchasableAddons | Where-Object { ($_.rateCodes | 
 Write-Host "Getting cancellation reasons..."
 $cancellationReasons = Invoke-RestMethod -Uri "$baseUrl/v1/memberships/self-service/contract-cancelation-reasons" -Method Get -Headers @{ 'x-api-key' = $apiKey }
 $cancellationReason = $cancellationReasons | Where-Object { $_.cancelationReasonName -eq $cancellationReasonName }
-if ($cancellationReason -eq $null) {
+if ($null -eq $cancellationReason) {
   Write-Error "Cancellation reason '$cancellationReasonName' not found!"
   exit
 }
@@ -78,6 +92,10 @@ $newMonthlyTotal = 0.00
 $todayPayment = 0.00
 
 foreach ($addOn in $contract.moduleContracts) {
+  if (($addOn.rateCodes | Where-Object { $_.name -like 'Addon:*' }).Count -eq 0) {
+    continue
+  }
+
   $oldMonthlyTotal += $addOn.price
 
   $addonName = ($addOn.rateCodes | Where-Object { $_.name -like 'Addon:*' } | Select-Object -First 1).name.Replace('Addon: ', '')
@@ -112,12 +130,48 @@ foreach ($purchasableAddon in $visiblePurchasableAddons) {
 
   $paymentFrequency = $paymentFrequencies[0]
 
+  $previewBody = ConvertTo-Json @{
+    additionalModuleId = $purchasableAddon.id
+    paymentFrequencyId = $paymentFrequency.id
+    bookTrialPeriod    = $false
+  }
+  $previewResponse = Invoke-RestMethod -Uri "$baseUrl/v1/memberships/$($contract.id)/self-service/additional-modules/purchase/preview" -Method Post -Body $previewBody -ContentType 'application/json' -Headers @{ 'x-api-key' = $apiKey } -StatusCodeVariable "statusCode"
+  if ($statusCode -ne 200) {
+    Write-Error "Failed to preview addon $($purchasableAddon.name). Status code: $statusCode, Response: $($previewResponse | ConvertTo-Json -Compress)"
+    exit
+  }
+  
+  if ($Verbose) {
+    Write-Host "Preview request for addon $($purchasableAddon.name):" -ForegroundColor DarkGray
+    Write-Host "POST /v1/memberships/$($contract.id)/self-service/additional-modules/purchase/preview" -ForegroundColor DarkGray
+    Write-Host $previewBody -ForegroundColor DarkGray
+    Write-Host "Preview response for addon $($purchasableAddon.name):" -ForegroundColor DarkGray
+    Write-Host (ConvertTo-Json $previewResponse -Depth 10) -ForegroundColor DarkGray
+    Write-Host ""
+  }
+
+  if ($previewResponse.validationStatus -ne 'ADDITIONAL_MODULE_PURCHASABLE') {
+    Write-Error "Addon $($purchasableAddon.name) validation failed: $($previewResponse.validationStatus)"
+    exit
+  }
+
+  if ($previewResponse.dueNow.length -eq 0) {
+    Write-Error "No due now amount found for addon $($purchasableAddon.name)!"
+    exit
+  }
+
+  $proRata = 0.0
+
+  foreach ($dueNowItem in $previewResponse.dueNow) {
+    $proRata += $dueNowItem.amount.amount
+  }
+
   $newAddon = @{ 
     id                 = $purchasableAddon.id
     name               = $purchasableAddon.name
     price              = $paymentFrequency.price.amount
     paymentFrequencyId = $paymentFrequency.id
-    proRata            = 999.99
+    proRata            = $proRata
     startDate          = $today
     hasOnlineTrial     = $null -ne $purchasableAddon.trialPeriodConfig
   }
@@ -127,22 +181,8 @@ foreach ($purchasableAddon in $visiblePurchasableAddons) {
   $todayPayment += $newAddon.proRata
 }
 
-# Validate
-#/v1/memberships/{contractId}/self-service/additional-modules/validate
-foreach ($addon in $toAdd) {
-  $body = [ordered]@{
-    additionalModuleId = $addon.id
-    paymentFrequencyId = $addon.paymentFrequencyId
-    bookTrialPeriod    = $addon.hasOnlineTrial
-  }
-
-  $validateResponse = Invoke-RestMethod -Uri "$baseUrl/v1/memberships/$($contract.id)/self-service/additional-modules/validate" -Method Post -Body (ConvertTo-Json $body) -ContentType 'application/json' -Headers @{ 'x-api-key' = $apiKey } -StatusCodeVariable "statusCode"
-  #Write-Host "Validated addon $($addon.name): [$statusCode] $($validateResponse.validationStatus)"
-  if ($validateResponse.validationStatus -ne 'ADDITIONAL_MODULE_PURCHASABLE') {
-    Write-Error "Addon $($addon.name) validation failed: $($validateResponse.validationStatus)"
-    exit
-  }
-}
+$creditToUse = [Math]::Min($accountBalance, $todayPayment)
+$todayPayment -= $creditToUse
 
 # Print summary
 
@@ -158,6 +198,9 @@ foreach ($addon in $addonsToRemove) {
 Write-Host "-------------------------------------------"
 Write-Host "Customer           : $($customer.firstName) $($customer.lastName) [$($customer.id)]"
 Write-Host "Current Membership : $($contract.rateName) [$($contract.id)]"
+Write-Host "-------------------------------------------"
+Write-Host "Account Balance    : $($accountBalance.ToString("c"))"
+Write-Host "Credit to Use      : $($creditToUse.ToString("c"))"
 Write-Host "-------------------------------------------"
 
 foreach ($addon in $noChange) {
@@ -186,7 +229,18 @@ Write-Host "Today's Payment: $($todayPayment.ToString("c"))"
 
 Write-Host "-------------------------------------------"
 
-Write-Host "API Calls:"
+$choices = [ChoiceDescription[]] @(
+  [ChoiceDescription]::new("&Yes (Change Addons)", "Add and remove addons"),
+  [ChoiceDescription]::new("&No (Skip)", "Do nothing")
+)
+
+$choice = $host.UI.PromptForChoice('Change Addons', 'Do you want to change the addons?', $choices, 1)
+if ($choice -eq 1) {
+  Write-Host "Skipping"
+  exit 0
+}
+
+
 foreach ($addon in $toAdd) {
   $body = [ordered]@{
     additionalModuleId = $addon.id
@@ -194,12 +248,19 @@ foreach ($addon in $toAdd) {
     bookTrialPeriod    = $addon.hasOnlineTrial
   }
 
-  Write-Host ""
-  Write-Host "# Purchase addon: $($addon.name)"
-  Write-Host "POST /v1/memberships/$($contract.id)/self-service/additional-modules/purchase"
-  Write-Host (ConvertTo-Json $body)
-  Write-Host ""
-  Write-Host "-------------------------------------------"
+  Write-Host "Purchasing addon $($addon.name)..."
+
+  if ($Verbose) {
+    Write-Host ""
+    Write-Host "# Purchase addon: $($addon.name)" -ForegroundColor DarkGray
+    Write-Host "POST /v1/memberships/$($contract.id)/self-service/additional-modules/purchase" -ForegroundColor DarkGray
+    Write-Host (ConvertTo-Json $body) -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Host "-------------------------------------------" -ForegroundColor DarkGray
+  }
+
+  $addResponse = Invoke-RestMethod -Method Post -Uri "$baseUrl/v1/memberships/$($contract.id)/self-service/additional-modules/purchase" -Body (ConvertTo-Json $body) -ContentType "application/json" -Headers @{ "x-api-key" = $apiKey }
+  $addon.contractId = $addResponse.id
 }
 
 foreach ($addon in $toRemove) {
@@ -208,27 +269,81 @@ foreach ($addon in $toRemove) {
     cancelationReasonId = $cancellationReason.cancelationReasonId
   }
 
-  Write-Host ""
-  Write-Host "# Cancel addon: $($addon.name)"
-  Write-Host "POST /v1/memberships/$($contract.id)/self-service/additional-module-contracts/$($addon.id)/ordinary-cancelation"
-  Write-Host (ConvertTo-Json $body)
-  Write-Host ""
-  Write-Host "-------------------------------------------"
-}
+  Write-Host "Cancelling addon $($addon.name)..."
 
-$body = [ordered]@{
-  amount              = @{
-    amount   = [Math]::Round($todayPayment, 2)
-    currency = 'GBP'
+  if ($Verbose) {
+    Write-Host ""
+    Write-Host "# Cancel addon: $($addon.name)" -ForegroundColor DarkGray
+    Write-Host "POST /v1/memberships/$($contract.id)/self-service/additional-module-contracts/$($addon.id)/ordinary-cancelation" -ForegroundColor DarkGray
+    Write-Host (ConvertTo-Json $body) -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Host "-------------------------------------------" -ForegroundColor DarkGray
   }
-  paymentRequestToken = 'TOKEN_FROM_PAYMENT_SESSION'
-}
-Write-Host ""
-Write-Host "# Book upfront payment"
-Write-Host "POST /v1/customers/$($memberId)/account/payment"
-Write-Host (ConvertTo-Json $body)
-Write-Host ""
 
-Write-Host "-------------------------------------------"
+  $cancelResponse = Invoke-RestMethod -Method Post -Uri "$baseUrl/v1/memberships/$($contract.id)/self-service/additional-module-contracts/$($addon.id)/ordinary-cancelation" -Body (ConvertTo-Json $body) -ContentType "application/json" -Headers @{ "x-api-key" = $apiKey }
+}
+
+if ($todayPayment -gt 0) {
+  # Find debt claims for new addons
+  # TODO: get transactions for new addons to find debt claims
+  $debtClaimIds = @()
+
+  $transactionsStartDate = [DateTime]::Today.ToString("yyyy-MM-dd")
+  $transactionsEndDate = [DateTime]::Today.AddMonths(1).ToString("yyyy-MM-dd")
+  $transactions = Invoke-RestMethod -Method Get -Uri "$baseUrl/v1/customers/$($memberId)/transactions?startDate=$transactionsStartDate&endDate=$transactionsEndDate" -Headers @{ "x-api-key" = $apiKey }
+
+  foreach ($addon in $toAdd) {
+    $matchingTransactions = $transactions.result | Where-Object { $_.chargeType -eq 'MODULE_FEE' -and $_.mainContractId -eq $contract.id -and $_.subContractId -eq $addon.contractId -and $_.dueDate -eq $today.ToString("yyyy-MM-dd") }
+
+    if ($matchingTransactions.Count -eq 0) {
+      Write-Error "No matching transactions found for addon $($addon.name) with pro-rata amount $($addon.proRata) due today."
+      exit 1
+    }
+
+    if ($matchingTransactions.Count -gt 1) {
+      Write-Error "Multiple matching transactions found for addon $($addon.name) with pro-rata amount $($addon.proRata) due today."
+      exit 1
+    }
+
+    $debtClaimIds += $matchingTransactions[0].id
+  }
+
+  $paymentRequestBody = ConvertTo-Json @{
+    amount                  = $todayPayment
+    scope                   = 'ECOM'
+    permittedPaymentChoices = @("CREDIT_CARD")
+    referenceText           = 'TEST Addon Upfront Fee'
+  }
+
+  $sessionToken = Invoke-RestMethod -Uri "$baseUrl/v1/payments/user-session" -Method Post -Headers @{ 'X-Api-Key' = $apiKey } -Body $paymentRequestBody -ContentType 'application/json'
+  Write-Host "  - Session Token: $($sessionToken.token)" -ForegroundColor Green
+  Write-Host "    http://localhost:3000/payment-page.html?paymentSessionToken=$($sessionToken.token)" -ForegroundColor DarkGray
+  $paymentRequestToken = Read-Host -Prompt "Enter payment request token"
+
+  $body = [ordered]@{
+    amount              = @{
+      amount   = [Math]::Round($todayPayment, 2)
+      currency = 'GBP'
+    }
+    paymentRequestToken = $paymentRequestToken
+    debtClaimsId        = $debtClaimIds
+  }
+
+  Write-Host "Booking upfront payment for addons..."
+
+  if ($Verbose) {
+    Write-Host ""
+    Write-Host "# Book upfront payment" -ForegroundColor DarkGray
+    Write-Host "POST /v1/customers/$($memberId)/account/payment" -ForegroundColor DarkGray
+    Write-Host (ConvertTo-Json $body) -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Host "-------------------------------------------"
+  }
+
+  $paymentResponse = Invoke-RestMethod -Method Post -Uri "$baseUrl/v1/customers/$($memberId)/account/payment" -Body (ConvertTo-Json $body) -ContentType "application/json" -Headers @{ "x-api-key" = $apiKey }
+}
+else {
+  Write-Host "No upfront payment required." -ForegroundColor Yellow
+}
 
 Write-Host 'Done!'

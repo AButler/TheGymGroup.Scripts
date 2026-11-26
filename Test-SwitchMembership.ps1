@@ -1,5 +1,9 @@
 using namespace System.Management.Automation.Host
 
+param(
+  [switch]$Verbose
+)
+
 $ErrorActionPreference = 'Stop'
 
 $memberId = Read-Host 'Enter existing Member ID'
@@ -7,7 +11,7 @@ $memberId = Read-Host 'Enter existing Member ID'
 if ([string]::IsNullOrEmpty($memberId)) {
   exit 1
 }
-$tenant = 'sit'
+$tenant = 'dev'
 $baseUrl = "https://tgg-$tenant.open-api.sandbox.perfectgym.com"
 
 $gymIds = (ConvertFrom-Json (Get-Content (Join-Path $PSScriptRoot 'api-keys.json') -Raw) -AsHashtable)[$tenant]
@@ -85,6 +89,7 @@ $previewBody = @{
   sourceContractId          = $primaryContract.id
   startDate                 = (Get-Date).ToString('yyyy-MM-dd')
   selectedOptionalModuleIds = @()
+  offsetReleasedPayments    = $true
 }
 
 if ($primaryContract.price -gt $destination.price) {
@@ -92,11 +97,18 @@ if ($primaryContract.price -gt $destination.price) {
   $previewBody.selectedOptionalModuleIds += $destination.adminFeeId
 }
 
-Write-Host (ConvertTo-Json $previewBody -Depth 10)
+if ($Verbose) {
+  Write-Host "Preview Body:" -ForegroundColor DarkGray
+  Write-Host "  POST /v1/memberships/$memberId/membership-switch/preview" -ForegroundColor DarkGray
+  Write-Host (ConvertTo-Json $previewBody -Depth 10) -ForegroundColor DarkGray
+}
 
 $previewResponse = Invoke-RestMethod -Uri "$baseUrl/v1/memberships/$memberId/membership-switch/preview" -Method Post -Headers @{ 'x-api-key' = $apiKey } -Body (ConvertTo-Json $previewBody) -ContentType 'application/json'
 
-Write-Host (ConvertTo-Json $previewResponse -Depth 10)
+if ($Verbose) {
+  Write-Host "Preview Response:" -ForegroundColor DarkGray
+  Write-Host (ConvertTo-Json $previewResponse -Depth 10) -ForegroundColor DarkGray
+}
 
 $dueOnSigningAmount = $previewResponse.paymentPreview.dueOnSigningAmount.amount
 
@@ -113,6 +125,7 @@ if ($previewResponse.accountBalanceBeforeUpdate.amount -lt 0) {
 $transactionCost = [decimal]$previewResponse.accountBalanceBeforeUpdate.amount - [decimal]$previewResponse.accountBalanceAfterUpdate.amount
 
 $dueToday = [Math]::Max(0.0, - ([decimal]$previewResponse.accountBalanceAfterUpdate.amount))
+#$dueToday = $previewResponse.paymentPreview.dueOnSigningAmount.amount
 
 $response = [ordered]@{
   transactionSummary = [ordered]@{
@@ -130,6 +143,7 @@ $response = [ordered]@{
 Write-Host "TGG API Response:"
 Write-Host (ConvertTo-Json $response -Depth 10)
 Write-Host ""
+
 
 Write-Host "Due today: $($dueToday.ToString("C"))"
 
@@ -161,6 +175,7 @@ $switchBody = @{
   startDate                  = (Get-Date).ToString('yyyy-MM-dd')
   selectedOptionalModuleIds  = $previewBody.selectedOptionalModuleIds
   initialPaymentRequestToken = $paymentRequestToken
+  offsetReleasedPayments     = $true
 }
 
 $switchResponse = Invoke-RestMethod -Uri "$baseUrl/v1/memberships/$memberId/membership-switch" -Method Post -Headers @{ 'x-api-key' = $apiKey } -Body (ConvertTo-Json $switchBody) -ContentType 'application/json'

@@ -6,20 +6,21 @@ if ([string]::IsNullOrEmpty($memberId)) {
   exit 1
 }
 
-$tenant = 'dev'
+$tenant = 'sit'
 $baseUrl = "https://tgg-$tenant.open-api.sandbox.perfectgym.com"
+$webBaseUrl = $baseUrl -replace '.open-api.', '.web.'
 
 $gymIds = (ConvertFrom-Json (Get-Content (Join-Path $PSScriptRoot 'api-keys.json') -Raw) -AsHashtable)[$tenant]
 
 $dayPassesToPurchase = @(
   @{
     name         = '1 day pass'
-    studioId     = '1210133180'
-    daysInFuture = 0
+    studioId     = '1210088240'
+    daysInFuture = 2
   },
   @{
     name         = '3 day pass'
-    studioId     = '1210133180'
+    studioId     = '1210013240'
     daysInFuture = 2
   }
 )
@@ -46,12 +47,13 @@ foreach ($dayPass in $dayPassesToPurchase) {
 
   Write-Host "  - Creating payment token..."
   $paymentRequestBody = ConvertTo-Json @{
-    amount                  = $dayPassDetails.price.amount
+    amount                  = 8.50
     scope                   = 'ECOM'
     customerId              = $memberId
     permittedPaymentChoices = @("CREDIT_CARD")
     referenceText           = $dayPassDetails.name
   }
+
   $sessionToken = Invoke-RestMethod -Uri "$baseUrl/v1/payments/user-session" -Method Post -Headers @{ 'x-api-key' = $apiKey } -Body $paymentRequestBody -ContentType 'application/json'
 
   Write-Host "  - Session Token: $($sessionToken.token)" -ForegroundColor Green
@@ -66,6 +68,7 @@ foreach ($dayPass in $dayPassesToPurchase) {
     customerId          = $memberId
     validFrom           = $today.AddDays($dayPass.daysInFuture).ToString("yyyy-MM-dd")
     paymentRequestToken = $paymentRequestToken
+    voucherCode         = "ANDREWTEST50"
   }
 
   Write-Host $purchaseBody -ForegroundColor DarkGray
@@ -84,5 +87,7 @@ $purchasedDayPasses = Invoke-RestMethod -Uri "$baseUrl/v1/online-offers/$memberI
 foreach ($purchasedDayPass in $purchasedDayPasses) {
   Write-Host "  - [$($purchasedDayPass.onlineOfferPurchaseId)] $($purchasedDayPass.name)" -ForegroundColor Green
 }
+
+Write-Host "$webBaseUrl/#/customermanagement/$memberId/overview" -ForegroundColor DarkGray
 
 Write-Host 'Done!'
